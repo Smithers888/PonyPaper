@@ -212,6 +212,10 @@ public class PonySceneController implements SharedPreferences.OnSharedPreference
     private final Rect tmpSrc = new Rect();
     private final Rect tmpDst = new Rect();
     private final Rect clipRect = new Rect();
+    /** Changed-pony dests for {@link SurfaceHolder#lockCanvas(Rect)}. */
+    private final Rect ponyBounds = new Rect();
+    /** Copy passed to {@code lockCanvas}; the holder may expand it. */
+    private final Rect lockDirty = new Rect();
     /** When true, the next locked frame must paint even if ponies look unchanged. */
     private boolean forceSceneRedraw = true;
     private int lastBgDestLeft = Integer.MIN_VALUE;
@@ -310,8 +314,9 @@ public class PonySceneController implements SharedPreferences.OnSharedPreference
                 : context;
         this.handler = handler;
         this.surface = surface;
-        // Nearest-neighbour: software wallpaper fills the surface every frame, and
-        // bilinear filtering of a large background is a major heat source.
+        // Nearest-neighbour: software wallpaper fills the locked region every
+        // frame, and bilinear filtering of a large background is a major heat
+        // source
         paint.setFilterBitmap(false);
         paint.setDither(false);
     }
@@ -1428,11 +1433,13 @@ public class PonySceneController implements SharedPreferences.OnSharedPreference
 
         float xOffset = surface.getBackgroundXOffset();
         float yOffset = surface.getBackgroundYOffset();
+        boolean backgroundMoved = false;
         if (background != null && !background.isRecycled() && frameW > 0 && frameH > 0) {
             coverDestRect(background.getWidth(), background.getHeight(),
                     frameW, frameH, xOffset, yOffset, tmpDst);
             if (tmpDst.left != lastBgDestLeft || tmpDst.top != lastBgDestTop) {
                 needDraw = true;
+                backgroundMoved = true;
             }
         }
 
@@ -1445,13 +1452,35 @@ public class PonySceneController implements SharedPreferences.OnSharedPreference
             return;
         }
 
+        Rect dirtyArg = null;
+        // Software wallpaper only. Dream uses lockHardwareCanvas, which has no
+        // dirty-rect form; passing one here skipped the hardware lock and the
+        // software fallback capped the saver well below target FPS.
+        if (!forceSceneRedraw
+                && !backgroundMoved
+                && !surface.shouldShowClock()
+                && !surface.shouldLockHardwareCanvas()
+                && ponies != null
+                && frameW > 0 && frameH > 0
+                && ponies.unionChangedDrawBounds(ponyBounds)
+                && clipDirtyToSurface(ponyBounds, frameW, frameH)
+                && dirtyRectSavesFill(ponyBounds, frameW, frameH)) {
+            lockDirty.set(ponyBounds);
+            dirtyArg = lockDirty;
+        }
+ 
         Canvas c = null;
         try {
-            c = lockFrameCanvas(holder);
+            c = lockFrameCanvas(holder, dirtyArg);
             // Surface may be lost or not yet ready; never touch a null/zero canvas.
             if (c != null && c.getWidth() > 0 && c.getHeight() > 0) {
                 int canvasW = c.getWidth();
                 int canvasH = c.getHeight();
+                // lockCanvas(dirty) should already clip; keep the clip if a
+                // driver returns a full canvas without applying the hint.
+                if (dirtyArg != null && !lockDirty.isEmpty()) {
+                    c.clipRect(lockDirty);
+                }
                 Bitmap drawBg = background;
                 if (drawBg != null && drawBg.isRecycled()) {
                     drawBg = null;
@@ -1469,11 +1498,14 @@ public class PonySceneController implements SharedPreferences.OnSharedPreference
                 }
                 if (ponies != null) {
                     ponies.draw(c);
+                    ponies.commitDrawnBounds();
                 }
                 if (surface.shouldShowClock()) {
                     dreamClock.draw(c, surface.getContext(), surface.shouldShowClockDate());
                 }
                 forceSceneRedraw = false;
+            } else {
+                forceSceneRedraw = true;
             }
         } finally {
             if (c != null) holder.unlockCanvasAndPost(c);
@@ -1501,6 +1533,17 @@ public class PonySceneController implements SharedPreferences.OnSharedPreference
     }
 
     private Canvas lockFrameCanvas(SurfaceHolder holder) {
+        return lockFrameCanvas(holder, null);
+    }
+ 
+    /**
+     * Locks the surface. {@code dirty} is software-only ({@code lockHardwareCanvas}
+     * has no dirty-rect form); wallpaper idle/small-motion frames pass pony
+     * dests so the locked clip is not the whole panel. The holder may expand
+     * {@code dirty} in place. Null dirty locks the full surface. Hardware hosts
+     * ignore {@code dirty} so the dream never mixes lock types.
+     */
+    private Canvas lockFrameCanvas(SurfaceHolder holder, Rect dirty) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 && hardwareCanvasAllowed
                 && surface.shouldLockHardwareCanvas()) {
@@ -1514,7 +1557,41 @@ public class PonySceneController implements SharedPreferences.OnSharedPreference
             }
             hardwareCanvasAllowed = false;
         }
+        if (dirty != null && !dirty.isEmpty()) {
+            try {
+                Canvas partial = holder.lockCanvas(dirty);
+                if (partial != null) {
+                    return partial;
+                }
+            } catch (RuntimeException e) {
+                Log.w("PonyPaper", "Dirty canvas lock failed; using full surface", e);
+            }
+            // Full-surface fallback: caller must not clip to the old dirty rect.
+            dirty.setEmpty();
+        }
         return holder.lockCanvas();
+    }
+ 
+    /**
+     * Pad one pixel for rounding, then clip to the surface. Returns false if
+     * nothing on-screen would be updated.
+     */
+    private static boolean clipDirtyToSurface(Rect dirty, int frameW, int frameH) {
+        if (dirty == null || dirty.isEmpty() || frameW <= 0 || frameH <= 0) {
+            return false;
+        }
+        dirty.inset(-1, -1);
+        return dirty.intersect(0, 0, frameW, frameH) && !dirty.isEmpty();
+    }
+ 
+    /**
+     * True when a single dirty rect is meaningfully smaller than a full fill.
+     * Spread-out ponies collapse to one AABB; locking that is not cheaper.
+     */
+    private static boolean dirtyRectSavesFill(Rect dirty, int frameW, int frameH) {
+        long dirtyArea = (long) dirty.width() * (long) dirty.height();
+        long frameArea = (long) frameW * (long) frameH;
+        return frameArea > 0 && dirtyArea * 2L < frameArea;
     }
 
     private void applySurfaceFrameRate(SurfaceHolder holder, float fps) {

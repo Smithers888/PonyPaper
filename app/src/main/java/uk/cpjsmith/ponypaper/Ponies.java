@@ -43,6 +43,12 @@ public class Ponies {
     private final Rect clipBounds = new Rect();
     private final Rect spriteSrc = new Rect();
     private final Rect spriteDst = new Rect();
+    /**
+     * Dest of ponies that left the herd since {@link #commitDrawnBounds}.
+     * Survives {@link #update} until a canvas post so a failed lock still
+     * erases the old sprite.
+     */
+    private final Rect pendingErase = new Rect();
     /** 5 ints per active pony; compared to {@link #lastVisualStamp} to skip blits. */
     private int[] visualStamp;
     private int[] lastVisualStamp;
@@ -213,6 +219,7 @@ public class Ponies {
             activePonies[i].doUpdate(clipBounds, deltaMs);
             if (activePonies[i].goneOffScreen()) {
                 Pony temp = activePonies[i];
+                temp.unionLastDrawnInto(pendingErase);
                 temp.reset();
                 if (inactivePonies.size() != 0) {
                     activePonies[i] = takeFromInactive();
@@ -229,6 +236,36 @@ public class Ponies {
     void draw(Canvas c) {
         for (int i = 0; i < activePonies.length; i++) {
             activePonies[i].drawOn(c, spriteSrc, spriteDst);
+        }
+    }
+ 
+    /**
+     * Dest that must be redrawn this frame: ponies that left since the last
+     * committed draw, plus previous and current dests of ponies whose sprite
+     * changed. Unchanged ponies are omitted so idle or small motion can
+     * {@code lockCanvas} a small rect instead of the full panel.
+     *
+     * @return false if the dirty region is empty
+     */
+    boolean unionChangedDrawBounds(Rect out) {
+        out.setEmpty();
+        boolean any = !pendingErase.isEmpty();
+        if (any) {
+            out.set(pendingErase);
+        }
+        for (int i = 0; i < activePonies.length; i++) {
+            if (activePonies[i].unionDirtyIfChanged(out)) {
+                any = true;
+            }
+        }
+        return any && !out.isEmpty();
+    }
+ 
+    /** Record dests actually posted; clears {@link #pendingErase}. */
+    void commitDrawnBounds() {
+        pendingErase.setEmpty();
+        for (int i = 0; i < activePonies.length; i++) {
+            activePonies[i].commitDrawnDest();
         }
     }
 

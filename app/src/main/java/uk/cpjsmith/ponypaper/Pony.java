@@ -75,6 +75,13 @@ public class Pony {
      * {@code min(w,h)/200} scale).
      */
     private float sizeFactor = 1f;
+    /** Dest of the last committed {@link #drawOn}; used for dirty-rect locks. */
+    private final Rect lastDrawnDest = new Rect();
+    private final Rect tmpDest = new Rect();
+    private final int[] lastStamp = new int[5];
+    private final int[] tmpStamp = new int[5];
+    private boolean hasLastDrawnDest;
+    private boolean hasLastStamp;
     
     /**
      * Creates a new {@code Pony} object.
@@ -128,6 +135,9 @@ public class Pony {
         posX = 0;
         posY = 0;
         frameTime = 0;
+        hasLastDrawnDest = false;
+        lastDrawnDest.setEmpty();
+        hasLastStamp = false;
         unloadActions();
     }
 
@@ -336,6 +346,71 @@ public class Pony {
                 motion == MOTION_DRAGGED, srcScratch, dstScratch);
     }
 
+    /**
+     * Pixel dest matching {@link #drawOn}, or empty if nothing would blit.
+     *
+     * @return true if {@code out} is non-empty
+     */
+    boolean fillDrawDest(Rect out) {
+        if (out == null) {
+            return false;
+        }
+        if (currentAction == null || !currentAction.isReady()
+                || currentAction.getAnimationTime(direction) <= 0) {
+            out.setEmpty();
+            return false;
+        }
+        float scale = getScale();
+        float y = posY;
+        if (motion == MOTION_DRAGGED) {
+            y -= 20f * scale;
+        }
+        currentAction.fillDestRect(posX, y, scale, direction, out);
+        return !out.isEmpty();
+    }
+ 
+    /**
+     * If this pony's sprite would differ from the last committed draw, union
+     * the previous dest and the current dest into {@code dirty}.
+     */
+    boolean unionDirtyIfChanged(Rect dirty) {
+        writeVisualStamp(tmpStamp, 0);
+        fillDrawDest(tmpDest);
+        boolean changed = !hasLastStamp;
+        if (!changed) {
+            for (int i = 0; i < lastStamp.length; i++) {
+                if (tmpStamp[i] != lastStamp[i]) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (!changed) {
+            return false;
+        }
+        if (hasLastDrawnDest) {
+            dirty.union(lastDrawnDest);
+        }
+        if (!tmpDest.isEmpty()) {
+            dirty.union(tmpDest);
+        }
+        return true;
+    }
+ 
+    /** Include the last blit so a replacement can erase this pony. */
+    void unionLastDrawnInto(Rect dirty) {
+        if (hasLastDrawnDest) {
+            dirty.union(lastDrawnDest);
+        }
+    }
+ 
+    void commitDrawnDest() {
+        fillDrawDest(lastDrawnDest);
+        hasLastDrawnDest = !lastDrawnDest.isEmpty();
+        writeVisualStamp(lastStamp, 0);
+        hasLastStamp = true;
+    }
+ 
     /**
      * Packed visual identity after {@link #doUpdate}: action, facing, sprite
      * frame, and pixel-snapped feet (with drag lift). Used to skip identical
